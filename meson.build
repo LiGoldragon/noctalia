@@ -1153,6 +1153,7 @@ if build_tests
     'icon_resolver',
     'image_file_loader_data_uri',
     'image_source_log',
+    'idle_diagnostic',
     'input_area',
     'input_dispatcher',
     'input_password_mode',

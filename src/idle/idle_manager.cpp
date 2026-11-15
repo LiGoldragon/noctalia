@@ -10,6 +10,7 @@
 #include <cassert>
 #include <cmath>
 #include <limits>
+#include <string_view>
 #include <utility>
 
 namespace {
@@ -43,6 +44,46 @@ IdleManager::~IdleManager() {
   destroyHeartbeat();
 }
 
+std::string_view IdleManager::behaviorPhaseName(BehaviorPhase phase) noexcept {
+  switch (phase) {
+  case BehaviorPhase::Waiting:
+    return "waiting";
+  case BehaviorPhase::Fading:
+    return "fading";
+  case BehaviorPhase::Idled:
+    return "idled";
+  }
+  return "unknown";
+}
+
+std::string_view IdleManager::notificationRegistrationCauseName(NotificationRegistrationCause cause) noexcept {
+  switch (cause) {
+  case NotificationRegistrationCause::InitialConfig:
+    return "initial-config";
+  case NotificationRegistrationCause::ConfigReload:
+    return "config-reload";
+  case NotificationRegistrationCause::SessionState:
+    return "session-state";
+  case NotificationRegistrationCause::ScreenSaverSuppressedTimeout:
+    return "screensaver-suppressed-timeout";
+  case NotificationRegistrationCause::ScreenSaverReleaseAfterSuppression:
+    return "screensaver-release-after-suppression";
+  }
+  return "unknown";
+}
+
+std::int64_t IdleManager::monotonicMilliseconds(DiagnosticClock::time_point time) noexcept {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(time.time_since_epoch()).count();
+}
+
+std::int64_t
+IdleManager::elapsedMilliseconds(DiagnosticClock::time_point start, DiagnosticClock::time_point end) noexcept {
+  if (end <= start) {
+    return 0;
+  }
+  return std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
+}
+
 bool IdleManager::initialize(WaylandConnection& wayland, GraceBeginCallback onBegin, GraceEndCallback onEnd) {
   m_wayland = &wayland;
   m_onGraceBegin = std::move(onBegin);
@@ -71,15 +112,25 @@ void IdleManager::setScreenSaverInhibitLocks(std::int64_t locks) {
   m_screenSaverInhibitLocks = next;
   const bool inhibited = m_screenSaverInhibitLocks > 0;
   if (!wasInhibited && inhibited) {
+    kLog.info(
+        "idle diagnostic class=screensaver-inhibition-entered locks={} monotonic_ms={}", m_screenSaverInhibitLocks,
+        monotonicMilliseconds(DiagnosticClock::now())
+    );
     m_heartbeatCompositorIdle = false;
     if (m_liveIdleSeconds != 0) {
       m_liveIdleSeconds = 0;
       notifyLiveIdleChanged();
     }
   }
-  if (wasInhibited && !inhibited && m_idledWhileScreenSaverInhibited) {
-    m_idledWhileScreenSaverInhibited = false;
-    recreateBehaviorNotifications();
+  if (wasInhibited && !inhibited) {
+    kLog.info(
+        "idle diagnostic class=screensaver-inhibition-left locks={} monotonic_ms={}", m_screenSaverInhibitLocks,
+        monotonicMilliseconds(DiagnosticClock::now())
+    );
+    if (m_idledWhileScreenSaverInhibited) {
+      m_idledWhileScreenSaverInhibited = false;
+      recreateBehaviorNotifications(NotificationRegistrationCause::ScreenSaverReleaseAfterSuppression);
+    }
   }
 }
 
@@ -88,7 +139,7 @@ void IdleManager::setSessionLocked(bool locked) {
     return;
   }
   m_sessionLocked = locked;
-  recreateBehaviorNotifications();
+  recreateBehaviorNotifications(NotificationRegistrationCause::SessionState);
 }
 
 double IdleManager::effectiveTimeoutSeconds(const IdleBehaviorConfig& config) const {
@@ -99,6 +150,10 @@ double IdleManager::effectiveTimeoutSeconds(const IdleBehaviorConfig& config) co
 }
 
 void IdleManager::reload(const IdleConfig& config) {
+  const NotificationRegistrationCause registrationCause = m_hasLoadedIdleConfig
+      ? NotificationRegistrationCause::ConfigReload
+      : NotificationRegistrationCause::InitialConfig;
+  m_hasLoadedIdleConfig = true;
   clearBehaviors();
   m_idleConfig = config;
 
@@ -118,7 +173,7 @@ void IdleManager::reload(const IdleConfig& config) {
   }
 
   for (const auto& behavior : config.behaviors) {
-    createBehavior(behavior);
+    createBehavior(behavior, registrationCause);
   }
   syncHeartbeat();
 }
@@ -167,7 +222,9 @@ void IdleManager::clearBehaviors() {
   m_behaviors.clear();
 }
 
-void IdleManager::recreateBehaviorNotification(BehaviorState& behavior) {
+void IdleManager::recreateBehaviorNotification(
+    BehaviorState& behavior, NotificationRegistrationCause registrationCause
+) {
   if (m_wayland == nullptr || !m_wayland->hasIdleNotifier() || m_wayland->seat() == nullptr) {
     return;
   }
@@ -196,21 +253,29 @@ void IdleManager::recreateBehaviorNotification(BehaviorState& behavior) {
     return;
   }
   ext_idle_notification_v1_add_listener(behavior.notification, &kIdleNotificationListener, &behavior);
+  behavior.notificationGeneration = ++m_nextNotificationGeneration;
+  behavior.registeredAt = DiagnosticClock::now();
+  kLog.info(
+      "idle diagnostic behavior='{}' class=registration cause={} phase={} generation={} timeout_ms={} "
+      "monotonic_ms={}",
+      behavior.config.name, notificationRegistrationCauseName(registrationCause), behaviorPhaseName(behavior.phase),
+      behavior.notificationGeneration, timeoutMs, monotonicMilliseconds(behavior.registeredAt)
+  );
 }
 
-void IdleManager::recreateBehaviorNotifications() {
+void IdleManager::recreateBehaviorNotifications(NotificationRegistrationCause registrationCause) {
   if (m_wayland == nullptr || !m_wayland->hasIdleNotifier() || m_wayland->seat() == nullptr) {
     return;
   }
 
   cancelActiveGrace(false);
   for (auto& behavior : m_behaviors) {
-    recreateBehaviorNotification(*behavior);
+    recreateBehaviorNotification(*behavior, registrationCause);
   }
   kLog.debug("idle behavior notifications re-armed");
 }
 
-void IdleManager::createBehavior(const IdleBehaviorConfig& config) {
+void IdleManager::createBehavior(const IdleBehaviorConfig& config, NotificationRegistrationCause registrationCause) {
   if (!config.enabled) {
     return;
   }
@@ -235,7 +300,7 @@ void IdleManager::createBehavior(const IdleBehaviorConfig& config) {
   auto behavior = std::make_unique<BehaviorState>();
   behavior->owner = this;
   behavior->config = config;
-  recreateBehaviorNotification(*behavior);
+  recreateBehaviorNotification(*behavior, registrationCause);
   kLog.info(
       "registered idle behavior '{}' timeout={}s locked_timeout={}s", config.name, config.timeoutSeconds,
       config.lockedTimeoutSeconds
@@ -351,13 +416,19 @@ void IdleManager::handleIdled(void* data, ext_idle_notification_v1* /*notificati
   }
 
   IdleManager& self = *behavior->owner;
+  const auto now = DiagnosticClock::now();
+  kLog.info(
+      "idle diagnostic behavior='{}' class=protocol-idled phase={} generation={} elapsed_ms={} monotonic_ms={}",
+      behavior->config.name, behaviorPhaseName(behavior->phase), behavior->notificationGeneration,
+      elapsedMilliseconds(behavior->registeredAt, now), monotonicMilliseconds(now)
+  );
   if (self.m_screenSaverInhibitLocks > 0) {
     self.m_idledWhileScreenSaverInhibited = true;
     kLog.info(
         "idle behavior '{}' suppressed (screensaver inhibit locks={})", behavior->config.name,
         self.m_screenSaverInhibitLocks
     );
-    self.recreateBehaviorNotification(*behavior);
+    self.recreateBehaviorNotification(*behavior, NotificationRegistrationCause::ScreenSaverSuppressedTimeout);
     return;
   }
 
@@ -407,6 +478,12 @@ void IdleManager::handleResumed(void* data, ext_idle_notification_v1* /*notifica
   }
 
   IdleManager& self = *behavior->owner;
+  const auto now = DiagnosticClock::now();
+  kLog.info(
+      "idle diagnostic behavior='{}' class=protocol-resumed phase={} generation={} elapsed_ms={} monotonic_ms={}",
+      behavior->config.name, behaviorPhaseName(behavior->phase), behavior->notificationGeneration,
+      elapsedMilliseconds(behavior->registeredAt, now), monotonicMilliseconds(now)
+  );
   if (behavior->phase == BehaviorPhase::Fading) {
     kLog.info("idle behavior '{}' pre-action fade cancelled (user active)", behavior->config.name);
     self.cancelActiveGrace(true);

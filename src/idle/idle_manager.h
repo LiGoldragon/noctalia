@@ -13,6 +13,7 @@
 
 class WaylandConnection;
 struct ext_idle_notification_v1;
+struct IdleManagerTestAccess;
 
 class IdleManager {
 public:
@@ -53,10 +54,22 @@ public:
   static void handleHeartbeatResumed(void* data, ext_idle_notification_v1* notification);
 
 private:
+  friend struct IdleManagerTestAccess;
+
+  using DiagnosticClock = std::chrono::steady_clock;
+
   enum class BehaviorPhase : std::uint8_t {
     Waiting,
     Fading,
     Idled,
+  };
+
+  enum class NotificationRegistrationCause : std::uint8_t {
+    InitialConfig,
+    ConfigReload,
+    SessionState,
+    ScreenSaverSuppressedTimeout,
+    ScreenSaverReleaseAfterSuppression,
   };
 
   struct BehaviorState {
@@ -64,16 +77,23 @@ private:
     IdleBehaviorConfig config;
     ext_idle_notification_v1* notification = nullptr;
     BehaviorPhase phase = BehaviorPhase::Waiting;
+    std::uint64_t notificationGeneration = 0;
+    DiagnosticClock::time_point registeredAt{};
   };
 
+  [[nodiscard]] static std::string_view behaviorPhaseName(BehaviorPhase phase) noexcept;
+  [[nodiscard]] static std::string_view notificationRegistrationCauseName(NotificationRegistrationCause cause) noexcept;
+  [[nodiscard]] static std::int64_t monotonicMilliseconds(DiagnosticClock::time_point time) noexcept;
+  [[nodiscard]] static std::int64_t
+  elapsedMilliseconds(DiagnosticClock::time_point start, DiagnosticClock::time_point end) noexcept;
   [[nodiscard]] double effectiveTimeoutSeconds(const IdleBehaviorConfig& config) const;
   void clearBehaviors();
   void syncHeartbeat();
   void destroyHeartbeat();
   void notifyLiveIdleChanged();
-  void createBehavior(const IdleBehaviorConfig& config);
-  void recreateBehaviorNotification(BehaviorState& behavior);
-  void recreateBehaviorNotifications();
+  void createBehavior(const IdleBehaviorConfig& config, NotificationRegistrationCause cause);
+  void recreateBehaviorNotification(BehaviorState& behavior, NotificationRegistrationCause cause);
+  void recreateBehaviorNotifications(NotificationRegistrationCause cause);
   bool runBehavior(BehaviorState& behavior);
   void runResumeBehavior(BehaviorState& behavior);
   bool runAction(const IdleBehaviorConfig& behavior, const IdleActionRequest& action) const;
@@ -99,4 +119,6 @@ private:
   std::int64_t m_screenSaverInhibitLocks = 0;
   bool m_idledWhileScreenSaverInhibited = false;
   bool m_sessionLocked = false;
+  bool m_hasLoadedIdleConfig = false;
+  std::uint64_t m_nextNotificationGeneration = 0;
 };
