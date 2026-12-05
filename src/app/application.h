@@ -261,6 +261,7 @@ private:
   IdleInhibitor m_idleInhibitor;
   IdleManager m_idleManager;
   IdleGraceOverlay m_idleGraceOverlay;
+  IdleGraceOverlay m_inputLockGraceOverlay;
   HookManager m_hookManager;
   DependencyService m_dependencyService;
   GammaService m_gammaService;

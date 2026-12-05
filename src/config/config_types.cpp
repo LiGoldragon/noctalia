@@ -213,6 +213,17 @@ ResolvedIdleBehavior resolveIdleBehaviorActions(const IdleBehaviorConfig& behavi
   normalizeIdleBehaviorAction(tmp);
   const std::string& act = tmp.action;
 
+  if (act == "lock_input_only") {
+    if (!tmp.command.empty() || !tmp.resumeCommand.empty() || tmp.lockedTimeoutSeconds != 0.0) {
+      return {};
+    }
+    return {
+        .idleAction = idleAction(IdleActionKind::Lock),
+        .resumeAction = {},
+        .resumeCommand = {},
+        .inputOnlyLock = true,
+    };
+  }
   if (act == "lock") {
     return {
         .idleAction = idleAction(IdleActionKind::Lock),

@@ -262,7 +262,7 @@ struct IdleBehaviorConfig {
   std::string name;
   bool enabled = true;
   double timeoutSeconds = 0.0;
-  /// lock | screen_off | suspend | lock_and_suspend | command (custom shell strings)
+  /// lock | lock_input_only | screen_off | suspend | lock_and_suspend | command (custom shell strings)
   std::string action;
   std::string command;
   std::string resumeCommand;
@@ -328,6 +328,7 @@ struct ResolvedIdleBehavior {
   IdleActionRequest idleAction;
   IdleActionRequest resumeAction;
   std::string resumeCommand;
+  bool inputOnlyLock = false;
 
   bool operator==(const ResolvedIdleBehavior&) const = default;
 };

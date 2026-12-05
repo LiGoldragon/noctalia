@@ -102,6 +102,39 @@ location = "https://example.invalid/bad"
   }
 
   void checkIdleActionResolution() {
+    IdleBehaviorConfig inputLock{
+        .name = "input-lock",
+        .timeoutSeconds = 3600,
+        .action = "lock_input_only",
+        .command = {},
+        .resumeCommand = {},
+    };
+    const auto selected = resolveIdleBehaviorActions(inputLock);
+    if (!selected.inputOnlyLock || selected.idleAction.kind != IdleActionKind::Lock ||
+        selected.resumeAction.kind != IdleActionKind::None || !selected.resumeCommand.empty()) {
+      fail("idle: input-only selection must resolve to one native lock and no resume action");
+    }
+    inputLock.command = "unexpected-command";
+    if (resolveIdleBehaviorActions(inputLock).idleAction.kind != IdleActionKind::None) {
+      fail("idle: an input-only row with a command must be refused");
+    }
+    inputLock.command.clear();
+    inputLock.resumeCommand = "unexpected-command";
+    if (resolveIdleBehaviorActions(inputLock).idleAction.kind != IdleActionKind::None) {
+      fail("idle: an input-only row with a resume command must be refused");
+    }
+    inputLock.resumeCommand.clear();
+    inputLock.lockedTimeoutSeconds = 1;
+    if (resolveIdleBehaviorActions(inputLock).idleAction.kind != IdleActionKind::None) {
+      fail("idle: an input-only row must not arm while locked");
+    }
+    inputLock.lockedTimeoutSeconds = 0;
+    inputLock.action = "lock";
+    const auto ordinary = resolveIdleBehaviorActions(inputLock);
+    if (ordinary.inputOnlyLock || ordinary.idleAction.kind != IdleActionKind::Lock) {
+      fail("idle: the original lock action must remain ordinary");
+    }
+
     const IdleBehaviorConfig screenOff{
         .name = "screen-off",
         .enabled = true,

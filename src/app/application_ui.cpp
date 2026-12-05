@@ -726,6 +726,7 @@ void Application::initNotificationAndOsd() {
   );
   m_configService.addReloadCallback([this]() { m_osdOverlay.onConfigReload(); });
   m_idleGraceOverlay.initialize(m_wayland, &m_renderContext);
+  m_inputLockGraceOverlay.initialize(m_wayland, &m_renderContext);
   m_wayland.setIdleCapabilitiesReadyCallback([this]() { m_idleManager.reload(m_configService.config().idle); });
   m_idleManager.initialize(
       m_wayland,
@@ -753,6 +754,12 @@ void Application::initNotificationAndOsd() {
           m_lockScreen.clearPrimedDesktopCaptures();
         }
       }
+  );
+  m_idleManager.setInputLockGraceCallbacks(
+      [this](std::chrono::milliseconds fade, std::function<void()> done) {
+        m_inputLockGraceOverlay.show(fade, std::move(done));
+      },
+      [this]() { m_inputLockGraceOverlay.hide(); }
   );
   m_idleManager.setActionRunner(
       [this](const IdleBehaviorConfig& /*behavior*/, const IdleActionRequest& action) -> bool {

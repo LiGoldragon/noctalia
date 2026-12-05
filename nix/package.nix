@@ -41,6 +41,7 @@
   jemalloc,
   makeWrapper,
   git,
+  tzdata,
   autoAddDriverRunpath,
   # DEPRECATED: no longer affects the build; kept for `.override` compat.
   cudaSupport ? config.cudaSupport,
@@ -62,7 +63,7 @@ let
 in
 lib.warnIf cudaSupport
   "noctalia: `cudaSupport` no longer has any effect (autoAddDriverRunpath is now always applied); this argument will be removed in the future."
-  stdenv.mkDerivation {
+  stdenv.mkDerivation ({
   pname = "noctalia";
   inherit version;
 
@@ -136,3 +137,16 @@ lib.warnIf cudaSupport
     mainProgram = "noctalia";
   };
 }
+// lib.optionalAttrs enableTests {
+  # Check time only: with enableTests = false no attribute here is set.
+  # plugin_git_export_test runs `git` through PATH (execvp); the program
+  # itself gets git from wrapProgram in postFixup.
+  nativeCheckInputs = [ git ];
+  # ical_parser_test's TZID fixtures carry no VTIMEZONE, so libical resolves
+  # them from the system zone directory (USE_BUILTIN_TZDATA is off). Nixpkgs'
+  # libical reads that directory from TZDIR (respect-env-tzdir.patch), as its
+  # own installCheckPhase sets it.
+  preCheck = ''
+    export TZDIR=${tzdata}/share/zoneinfo
+  '';
+})

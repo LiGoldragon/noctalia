@@ -749,6 +749,7 @@ void Application::reconcileOutputSurfaces() {
   m_hotCorners.onOutputChange();
   m_lockScreen.onOutputChange();
   m_idleGraceOverlay.onOutputChange();
+  m_inputLockGraceOverlay.onOutputChange();
   m_idleInhibitor.onOutputChange();
   m_overviewLauncherCapture.onOutputChange();
   m_screenshotService.onOutputChange();
@@ -1002,6 +1003,7 @@ void Application::initSystemBusServices() {
           // Idle grace overlay must not survive suspend; hide on both edges as a fallback when
           // fade-complete cleanup races with process freeze.
           m_idleGraceOverlay.hide();
+          m_inputLockGraceOverlay.hide();
           if (sleeping) {
             // Delay inhibit (when lock_before_suspend is on) holds sleep until we lock.
             // Do not use runAfterSessionLocked here — that slot belongs to lock-and-suspend.

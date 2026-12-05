@@ -40,6 +40,8 @@ namespace {
 IdleManager::IdleManager() = default;
 
 IdleManager::~IdleManager() {
+  // The application owns the overlay; its teardown does not call back into the manager.
+  m_onInputLockGraceEnd = {};
   clearBehaviors();
   destroyHeartbeat();
 }
@@ -95,6 +97,13 @@ bool IdleManager::initialize(WaylandConnection& wayland, GraceBeginCallback onBe
 }
 
 void IdleManager::setActionRunner(ActionRunner runner) { m_actionRunner = std::move(runner); }
+
+void IdleManager::setInputLockGraceCallbacks(
+    std::function<void(std::chrono::milliseconds, std::function<void()>)> onBegin, std::function<void()> onEnd
+) {
+  m_onInputLockGraceBegin = std::move(onBegin);
+  m_onInputLockGraceEnd = std::move(onEnd);
+}
 
 void IdleManager::setLiveIdleChangeCallback(std::function<void()> callback) {
   m_onLiveIdleChange = std::move(callback);
@@ -172,7 +181,14 @@ void IdleManager::reload(const IdleConfig& config) {
     return;
   }
 
+  const auto enabledLockRows = std::ranges::count_if(config.behaviors, [](const IdleBehaviorConfig& behavior) {
+    return behavior.enabled && resolveIdleBehaviorActions(behavior).idleAction.kind == IdleActionKind::Lock;
+  });
   for (const auto& behavior : config.behaviors) {
+    if (behavior.enabled && resolveIdleBehaviorActions(behavior).inputOnlyLock && enabledLockRows != 1) {
+      kLog.warn("input-only idle lock refused: expected one enabled native lock row");
+      continue;
+    }
     createBehavior(behavior, registrationCause);
   }
   syncHeartbeat();
@@ -213,6 +229,7 @@ void IdleManager::destroyHeartbeat() {
 
 void IdleManager::clearBehaviors() {
   cancelActiveGrace(false);
+  cancelInputLockGrace();
   for (auto& behavior : m_behaviors) {
     if (behavior->notification != nullptr) {
       ext_idle_notification_v1_destroy(behavior->notification);
@@ -240,6 +257,9 @@ void IdleManager::recreateBehaviorNotification(
     behavior.notification = nullptr;
   }
   behavior.phase = BehaviorPhase::Waiting;
+  if (behavior.inputOnlyLock && m_sessionLocked) {
+    return; // Arm the full configured wait on the locked -> unlocked transition.
+  }
 
   const double timeout = effectiveTimeoutSeconds(behavior.config);
   if (!behavior.config.enabled || !std::isfinite(timeout) || timeout <= 0.0) {
@@ -247,7 +267,8 @@ void IdleManager::recreateBehaviorNotification(
   }
 
   const auto timeoutMs = timeoutSecondsToMilliseconds(timeout);
-  behavior.notification = m_wayland->createIdleNotification(timeoutMs);
+  behavior.notification = behavior.inputOnlyLock ? m_wayland->createInputIdleNotification(timeoutMs)
+                                                 : m_wayland->createIdleNotification(timeoutMs);
   if (behavior.notification == nullptr) {
     kLog.warn("failed to re-register idle behavior '{}'", behavior.config.name);
     return;
@@ -269,8 +290,13 @@ void IdleManager::recreateBehaviorNotifications(NotificationRegistrationCause re
   }
 
   cancelActiveGrace(false);
+  if (registrationCause == NotificationRegistrationCause::SessionState) {
+    cancelInputLockGrace();
+  }
   for (auto& behavior : m_behaviors) {
-    recreateBehaviorNotification(*behavior, registrationCause);
+    if (!behavior->inputOnlyLock || registrationCause == NotificationRegistrationCause::SessionState) {
+      recreateBehaviorNotification(*behavior, registrationCause);
+    }
   }
   kLog.debug("idle behavior notifications re-armed");
 }
@@ -300,6 +326,7 @@ void IdleManager::createBehavior(const IdleBehaviorConfig& config, NotificationR
   auto behavior = std::make_unique<BehaviorState>();
   behavior->owner = this;
   behavior->config = config;
+  behavior->inputOnlyLock = resolved.inputOnlyLock;
   recreateBehaviorNotification(*behavior, registrationCause);
   kLog.info(
       "registered idle behavior '{}' timeout={}s locked_timeout={}s", config.name, config.timeoutSeconds,
@@ -406,7 +433,59 @@ void IdleManager::joinActiveGrace(BehaviorState& behavior) {
   m_graceBehaviors.push_back(&behavior);
 }
 
-void IdleManager::handleIdled(void* data, ext_idle_notification_v1* /*notification*/) {
+void IdleManager::beginInputLockGrace(BehaviorState& behavior) {
+  const float fadeSeconds = m_idleConfig.preActionFadeSeconds;
+  if (!std::isfinite(fadeSeconds) || fadeSeconds <= 0.0005F) {
+    behavior.phase = BehaviorPhase::Idled;
+    (void)runBehavior(behavior);
+    return;
+  }
+  if (m_fadingInputLock != nullptr) {
+    return;
+  }
+
+  const auto fade = std::chrono::milliseconds(
+      static_cast<int>(std::lround(std::clamp(static_cast<double>(fadeSeconds) * 1000.0, 1.0, 600000.0)))
+  );
+  behavior.phase = BehaviorPhase::Fading;
+  m_fadingInputLock = &behavior;
+  m_inputLockNotBefore = DiagnosticClock::now() + fade;
+  const auto generation = ++m_inputLockGraceGeneration;
+  m_inputLockGraceTimer.start(fade + std::chrono::milliseconds(250), [this, generation]() {
+    finishInputLockGrace(generation);
+  });
+  if (m_onInputLockGraceBegin) {
+    m_onInputLockGraceBegin(fade, [this, generation]() {
+      DeferredCall::callLater([this, generation]() { finishInputLockGrace(generation); });
+    });
+  }
+}
+
+void IdleManager::cancelInputLockGrace() {
+  auto* behavior = std::exchange(m_fadingInputLock, nullptr);
+  if (behavior == nullptr) {
+    return;
+  }
+  ++m_inputLockGraceGeneration;
+  m_inputLockGraceTimer.stop();
+  behavior->phase = BehaviorPhase::Waiting;
+  if (m_onInputLockGraceEnd) {
+    m_onInputLockGraceEnd();
+  }
+}
+
+void IdleManager::finishInputLockGrace(std::uint64_t generation) {
+  if (m_fadingInputLock == nullptr || generation != m_inputLockGraceGeneration || m_sessionLocked ||
+      DiagnosticClock::now() < m_inputLockNotBefore) {
+    return;
+  }
+  auto* behavior = m_fadingInputLock;
+  cancelInputLockGrace();
+  behavior->phase = BehaviorPhase::Idled;
+  (void)runBehavior(*behavior);
+}
+
+void IdleManager::handleIdled(void* data, ext_idle_notification_v1* notification) {
   auto* behavior = static_cast<BehaviorState*>(data);
   if (behavior == nullptr || behavior->owner == nullptr) {
     return;
@@ -422,6 +501,12 @@ void IdleManager::handleIdled(void* data, ext_idle_notification_v1* /*notificati
       behavior->config.name, behaviorPhaseName(behavior->phase), behavior->notificationGeneration,
       elapsedMilliseconds(behavior->registeredAt, now), monotonicMilliseconds(now)
   );
+  if (behavior->inputOnlyLock) {
+    if (!self.m_sessionLocked && notification != nullptr && behavior->notification == notification) {
+      self.beginInputLockGrace(*behavior);
+    }
+    return;
+  }
   if (self.m_screenSaverInhibitLocks > 0) {
     self.m_idledWhileScreenSaverInhibited = true;
     kLog.info(
@@ -471,7 +556,7 @@ void IdleManager::handleIdled(void* data, ext_idle_notification_v1* /*notificati
   self.runBehavior(*behavior);
 }
 
-void IdleManager::handleResumed(void* data, ext_idle_notification_v1* /*notification*/) {
+void IdleManager::handleResumed(void* data, ext_idle_notification_v1* notification) {
   auto* behavior = static_cast<BehaviorState*>(data);
   if (behavior == nullptr || behavior->owner == nullptr) {
     return;
@@ -484,6 +569,16 @@ void IdleManager::handleResumed(void* data, ext_idle_notification_v1* /*notifica
       behavior->config.name, behaviorPhaseName(behavior->phase), behavior->notificationGeneration,
       elapsedMilliseconds(behavior->registeredAt, now), monotonicMilliseconds(now)
   );
+  if (behavior->inputOnlyLock) {
+    if (notification != nullptr && behavior->notification == notification) {
+      if (self.m_fadingInputLock == behavior) {
+        self.cancelInputLockGrace();
+      } else if (behavior->phase == BehaviorPhase::Idled) {
+        behavior->phase = BehaviorPhase::Waiting;
+      }
+    }
+    return;
+  }
   if (behavior->phase == BehaviorPhase::Fading) {
     kLog.info("idle behavior '{}' pre-action fade cancelled (user active)", behavior->config.name);
     self.cancelActiveGrace(true);

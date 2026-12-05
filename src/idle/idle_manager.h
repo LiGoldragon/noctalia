@@ -39,9 +39,12 @@ public:
 
   bool initialize(WaylandConnection& wayland, GraceBeginCallback onBegin, GraceEndCallback onEnd);
   void setActionRunner(ActionRunner runner);
+  void setInputLockGraceCallbacks(
+      std::function<void(std::chrono::milliseconds, std::function<void()>)> onBegin, std::function<void()> onEnd
+  );
   void setLiveIdleChangeCallback(std::function<void()> callback);
   void reload(const IdleConfig& config);
-  /// D-Bus screensaver inhibits (e.g. Chrome video playback). Suppresses idle actions while > 0.
+  /// D-Bus screensaver inhibits apply only to ordinary idle behaviors.
   void setScreenSaverInhibitLocks(std::int64_t locks);
   /// While locked, behaviors with a positive lockedTimeoutSeconds re-arm at that shorter timeout.
   void setSessionLocked(bool locked);
@@ -76,6 +79,7 @@ private:
     IdleManager* owner = nullptr;
     IdleBehaviorConfig config;
     ext_idle_notification_v1* notification = nullptr;
+    bool inputOnlyLock = false;
     BehaviorPhase phase = BehaviorPhase::Waiting;
     std::uint64_t notificationGeneration = 0;
     DiagnosticClock::time_point registeredAt{};
@@ -100,6 +104,9 @@ private:
   void cancelActiveGrace(bool userCancelled);
   void graceFadeComplete();
   void joinActiveGrace(BehaviorState& behavior);
+  void beginInputLockGrace(BehaviorState& behavior);
+  void cancelInputLockGrace();
+  void finishInputLockGrace(std::uint64_t generation);
   [[nodiscard]] bool hasActiveGrace() const noexcept { return !m_graceBehaviors.empty(); }
 
   WaylandConnection* m_wayland = nullptr;
@@ -112,6 +119,12 @@ private:
   std::vector<BehaviorState*> m_graceBehaviors;
   bool m_activeGraceWillLock = false;
   std::uint64_t m_graceGeneration = 0;
+  std::function<void(std::chrono::milliseconds, std::function<void()>)> m_onInputLockGraceBegin;
+  std::function<void()> m_onInputLockGraceEnd;
+  BehaviorState* m_fadingInputLock = nullptr;
+  Timer m_inputLockGraceTimer;
+  DiagnosticClock::time_point m_inputLockNotBefore{};
+  std::uint64_t m_inputLockGraceGeneration = 0;
   std::vector<std::unique_ptr<BehaviorState>> m_behaviors;
   ext_idle_notification_v1* m_heartbeatNotification = nullptr;
   bool m_heartbeatCompositorIdle = false;
